@@ -1,7 +1,26 @@
+# Private configuration and credentials
+.env
+.env.*
+!.env.example
 config.yaml
+
+# Runtime data
 state.json
+catalogue.json
+preferences.json
+telegram_state.json
 bot.log
+*.log
 dumps/
+
+# Backups
+*.before_*
+*.bak
+*.backup
+*~
+
+# Python
 venv/
+.venv/
 __pycache__/
-config.yaml
+*.py[cod]

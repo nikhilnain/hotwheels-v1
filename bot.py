@@ -26,6 +26,7 @@ from urllib.parse import quote
 
 import requests
 import yaml
+import catalogue_manager as cm
 from playwright.async_api import async_playwright
 
 HERE = Path(__file__).resolve().parent
@@ -447,15 +448,17 @@ def fmt(p):
     return f"{p['name']}  {p.get('price', '')}  [{s}]"
 
 
-def clean_products(cfg, prods):
-    # key by product name, not id: the same product can come back with a
-    # JSON id on one check and a "dom:" id on the next, which caused false alerts
+def clean_products(cfg, prods, apply_filter=True):
+    # Key by product name because Blinkit may expose different IDs across scans.
     prods = {p["name"].strip().lower(): p for p in prods.values()
-             if not p["name"].strip().lower().startswith(
+             if p.get("name", "").strip().lower() and
+             not p["name"].strip().lower().startswith(
                  ("showing results", "results for", "search results"))}
-    # optional: only keep products whose name has one of these words (e.g. "die cast")
+
+    # Keep the existing stock-monitor filter, but allow catalogue discovery
+    # to collect valid listings without this additional restriction.
     only = [w.lower() for w in cfg.get("only_if_name_has") or []]
-    if only:
+    if apply_filter and only:
         prods = {k: p for k, p in prods.items()
                  if p.get("watched") or any(w in k.replace("-", " ") for w in only)}
     return prods
@@ -590,7 +593,32 @@ async def watch_address(cfg, checker, state, addr, once, interval, jitter, start
     while True:
         t0 = time.time()
         try:
-            prods = clean_products(cfg, await checker.check_address(addr))
+            raw_products = await checker.check_address(addr)
+
+            # Catalogue discovery uses all valid listings, without the
+            # additional only_if_name_has stock-monitor filter.
+            discovered = clean_products(
+                cfg, raw_products, apply_filter=False
+            )
+
+            if discovered:
+                sync_result = cm.sync_products(
+                    discovered,
+                    successful=True,
+                    complete=False
+                )
+
+                if sync_result["added"]:
+                    log.info(
+                        "[%s] Catalogue: %d new products discovered: %s",
+                        name,
+                        len(sync_result["added"]),
+                        ", ".join(sync_result["added"])
+                    )
+
+            # Monitor every discovered Hot Wheels listing.
+            # Preferences control notifications, not stock tracking.
+            prods = discovered
             failures = 0
         except Exception as e:
             failures += 1
@@ -618,11 +646,25 @@ async def watch_address(cfg, checker, state, addr, once, interval, jitter, start
             log.warning("[%s] got 0 results, ignoring this check", name)
         else:
             new = decide_alerts(cfg, state, name, prods, in_stock_now, time.time())
-            if new and not once:
+
+            # Stock history is updated for every monitored product above.
+            # Only products explicitly marked WATCH may generate alerts.
+            watched_new = [
+                (p, why) for p, why in new
+                if cm.get_preference(cm.product_key(p["name"])) == "WATCH"
+            ]
+
+            if new and len(watched_new) < len(new):
+                log.info(
+                    "[%s] Suppressed %d alerts due to IGNORE/UNDECIDED preferences",
+                    name, len(new) - len(watched_new)
+                )
+
+            if watched_new and not once:
                 lines = [f"- {p['name']} {p.get('price', '')} ({why})"
                          + (f"\n  {p['url']}" if p.get("url") else "")
-                         for p, why in new][:15]
-                title = f"Hot Wheels in stock on Blinkit at {name}! {len(new)} new"
+                         for p, why in watched_new][:15]
+                title = f"Hot Wheels in stock on Blinkit at {name}! {len(watched_new)} new"
                 log.info("ALERT: %s\n%s", title, "\n".join(lines))
                 send_alerts(cfg, title, lines + [BLINKIT + "/s/?q=hot%20wheels"])
             save_state(state)
@@ -639,10 +681,23 @@ async def run(cfg, once=False, headless=True, dump=False):
     jitter = int(cfg.get("jitter_seconds", 10))
     addrs = cfg["addresses"]
     try:
-        # all addresses run at the same time; starts are spread out so requests don't bunch up
-        await asyncio.gather(*[
-            watch_address(cfg, checker, state, a, once, interval, jitter, i * interval / len(addrs))
-            for i, a in enumerate(addrs)])
+        # Start all address scanners.
+        tasks = [
+            watch_address(
+                cfg, checker, state, a, once, interval, jitter,
+                i * interval / len(addrs)
+            )
+            for i, a in enumerate(addrs)
+        ]
+
+        # Telegram polling runs in the same process, not a separate service.
+        telegram_cfg = cfg.get("alerts", {}).get("telegram", {})
+        if not once and telegram_cfg.get("enabled"):
+            from telegram_catalogue import run_telegram
+            tasks.append(run_telegram(cfg))
+            log.info("Telegram catalogue controller enabled")
+
+        await asyncio.gather(*tasks)
     finally:
         await checker.stop()
 
